@@ -97,6 +97,71 @@ interface StatsSummary {
 
 const USERSCRIPT_URL = 'https://hubp.tbedu.top/userscript/github-accelerator.user.js'
 
+// 官方扩展版本以 GitHub Releases 最新 tag 为准，避免第三方二开扩展上报的更高版本号污染展示
+const OFFICIAL_RELEASE_URL = 'https://api.github.com/repos/hubporg/ghproxy-extension/releases/latest'
+const OFFICIAL_VERSION_CACHE = 'hubp:official-extension-version'
+const OFFICIAL_VERSION_TTL = 30 * 60 * 1000
+const FALLBACK_OFFICIAL_MAJOR = 1
+
+const officialVersion = ref<string | null>(null)
+
+async function loadOfficialVersion() {
+    try {
+        const raw = localStorage.getItem(OFFICIAL_VERSION_CACHE)
+        if (raw) {
+            const cached = JSON.parse(raw) as { v?: string; t?: number }
+            if (
+                cached &&
+                typeof cached.v === 'string' &&
+                /^\d+\.\d+\.\d+$/.test(cached.v) &&
+                typeof cached.t === 'number' &&
+                Date.now() - cached.t < OFFICIAL_VERSION_TTL
+            ) {
+                officialVersion.value = cached.v
+                return
+            }
+        }
+    } catch {
+        /* ignore */
+    }
+    try {
+        const controller = new AbortController()
+        const timer = window.setTimeout(() => controller.abort(), 4000)
+        const res = await fetch(OFFICIAL_RELEASE_URL, {
+            headers: { Accept: 'application/vnd.github+json' },
+            cache: 'no-cache',
+            signal: controller.signal
+        })
+        window.clearTimeout(timer)
+        if (!res.ok) return
+        const json = (await res.json()) as { tag_name?: string }
+        const tag = typeof json.tag_name === 'string' ? json.tag_name.replace(/^v/i, '') : ''
+        if (/^\d+\.\d+\.\d+$/.test(tag)) {
+            officialVersion.value = tag
+            try {
+                localStorage.setItem(OFFICIAL_VERSION_CACHE, JSON.stringify({ v: tag, t: Date.now() }))
+            } catch {
+                /* quota exceeded / disabled */
+            }
+        }
+    } catch {
+        /* 拿不到官方版本时退回主版本过滤 */
+    }
+}
+
+onMounted(loadOfficialVersion)
+
+const officialMajor = computed(() => {
+    const v = officialVersion.value
+    if (v) return Number(v.split('.')[0]) || FALLBACK_OFFICIAL_MAJOR
+    return FALLBACK_OFFICIAL_MAJOR
+})
+
+function isOfficialVersion(v: string): boolean {
+    const major = Number(v.split('.')[0])
+    return Number.isFinite(major) && major <= officialMajor.value
+}
+
 // 主源 + 备用源：主源不可用时自动降级
 const PRIMARY_URL = 'https://addon-analytics.hubp.org/stats/summary'
 const FALLBACK_URL = 'https://addon-analytics-hubp.tbedu.top/stats/summary'
@@ -167,8 +232,9 @@ function compareVersion(a: string, b: string): number {
 }
 
 const latestVersion = computed(() => {
+    if (officialVersion.value) return officialVersion.value
     if (!stats.value) return '...'
-    const versions = Object.keys(stats.value.installs_by_version || {})
+    const versions = Object.keys(stats.value.installs_by_version || {}).filter(isOfficialVersion)
     if (!versions.length) return '...'
     return versions.sort(compareVersion).pop()!
 })
@@ -211,7 +277,7 @@ function versionRows(source: SourceKey): VersionRow[] {
     const jumps = s.jumps_by_source_version?.[source] ?? {}
     const keys = new Set([...Object.keys(installs), ...Object.keys(jumps)])
     const rows: VersionRow[] = [...keys]
-        .filter((k) => k !== 'unknown' && /^\d+(\.\d+)*$/.test(k))
+        .filter((k) => k !== 'unknown' && /^\d+(\.\d+)*$/.test(k) && isOfficialVersion(k))
         .sort((a, b) => compareVersion(b, a))
         .map((k) => ({ v: k, installs: installs[k] ?? 0, jumps: jumps[k] ?? 0 }))
     const legacyInstalls = installs.unknown ?? 0
@@ -666,6 +732,7 @@ const devLoad = `// 方式 A：直接拖入 CRX（Chrome / Edge） [推荐]
                         <span v-if="statsLoading">加载中…</span>
                         <span v-else>暂无数据</span>
                     </p>
+                    <p class="text-[10px] text-soft mt-3">仅统计官方发布版本，忽略第三方二开上报</p>
                 </div>
             </div>
 
