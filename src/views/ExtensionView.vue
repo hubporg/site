@@ -97,59 +97,86 @@ interface StatsSummary {
 
 const USERSCRIPT_URL = 'https://hubp.tbedu.top/userscript/github-accelerator.user.js'
 
-// 官方扩展版本以 GitHub Releases 最新 tag 为准，避免第三方二开扩展上报的更高版本号污染展示
-const OFFICIAL_RELEASE_URL = 'https://api.github.com/repos/hubporg/ghproxy-extension/releases/latest'
-const OFFICIAL_VERSION_CACHE = 'hubp:official-extension-version'
-const OFFICIAL_VERSION_TTL = 30 * 60 * 1000
+// 扩展版本只认 GitHub Releases 实际正式发布过的版本：避免未发布的开发版本号（如 1.2.0）
+// 与第三方二开上报（如 2.0.0）混进展示。油猴脚本版本不走这套发布白名单，不做过滤。
+const OFFICIAL_RELEASES_URL = 'https://api.github.com/repos/hubporg/ghproxy-extension/releases?per_page=100'
+const OFFICIAL_RELEASES_CACHE = 'hubp:official-extension-releases'
+const OFFICIAL_RELEASES_TTL = 30 * 60 * 1000
 const FALLBACK_OFFICIAL_MAJOR = 1
 
 const officialVersion = ref<string | null>(null)
+// 已正式发布（非 draft、非 prerelease）的扩展版本号；拿不到时为 null，退回按主版本判断
+const officialReleases = ref<string[] | null>(null)
 
-async function loadOfficialVersion() {
+interface GithubRelease {
+    tag_name?: string
+    draft?: boolean
+    prerelease?: boolean
+}
+
+function normalizeReleaseTag(tag: unknown): string | null {
+    if (typeof tag !== 'string') return null
+    const v = tag.trim().replace(/^v/i, '')
+    return /^\d+(\.\d+)*$/.test(v) ? v : null
+}
+
+function readOfficialCache(): { latest: string; versions: string[] } | null {
     try {
-        const raw = localStorage.getItem(OFFICIAL_VERSION_CACHE)
-        if (raw) {
-            const cached = JSON.parse(raw) as { v?: string; t?: number }
-            if (
-                cached &&
-                typeof cached.v === 'string' &&
-                /^\d+\.\d+\.\d+$/.test(cached.v) &&
-                typeof cached.t === 'number' &&
-                Date.now() - cached.t < OFFICIAL_VERSION_TTL
-            ) {
-                officialVersion.value = cached.v
-                return
-            }
-        }
+        const raw = localStorage.getItem(OFFICIAL_RELEASES_CACHE)
+        if (!raw) return null
+        const cached = JSON.parse(raw) as { latest?: unknown; versions?: unknown; t?: unknown }
+        if (!cached || typeof cached.t !== 'number' || Date.now() - cached.t >= OFFICIAL_RELEASES_TTL) return null
+        const latest = normalizeReleaseTag(cached.latest)
+        const versions = Array.isArray(cached.versions)
+            ? cached.versions.map(normalizeReleaseTag).filter((v): v is string => !!v)
+            : []
+        if (!latest || !versions.length) return null
+        return { latest, versions }
     } catch {
-        /* ignore */
+        return null
+    }
+}
+
+async function loadOfficialReleases() {
+    const cached = readOfficialCache()
+    if (cached) {
+        officialVersion.value = cached.latest
+        officialReleases.value = cached.versions
+        return
     }
     try {
         const controller = new AbortController()
         const timer = window.setTimeout(() => controller.abort(), 4000)
-        const res = await fetch(OFFICIAL_RELEASE_URL, {
+        const res = await fetch(OFFICIAL_RELEASES_URL, {
             headers: { Accept: 'application/vnd.github+json' },
             cache: 'no-cache',
             signal: controller.signal
         })
         window.clearTimeout(timer)
         if (!res.ok) return
-        const json = (await res.json()) as { tag_name?: string }
-        const tag = typeof json.tag_name === 'string' ? json.tag_name.replace(/^v/i, '') : ''
-        if (/^\d+\.\d+\.\d+$/.test(tag)) {
-            officialVersion.value = tag
-            try {
-                localStorage.setItem(OFFICIAL_VERSION_CACHE, JSON.stringify({ v: tag, t: Date.now() }))
-            } catch {
-                /* quota exceeded / disabled */
-            }
+        const json = (await res.json()) as unknown
+        if (!Array.isArray(json)) return
+        const published = (json as GithubRelease[])
+            .filter((r) => r && r.draft !== true && r.prerelease !== true)
+            .map((r) => normalizeReleaseTag(r.tag_name))
+            .filter((v): v is string => !!v)
+        if (!published.length) return
+        // releases 接口按创建时间倒序，第一条正式 release 即最新正式版本
+        const latest = published[0]
+        const versions = [...new Set(published)]
+        officialVersion.value = latest
+        officialReleases.value = versions
+        try {
+            localStorage.setItem(OFFICIAL_RELEASES_CACHE, JSON.stringify({ latest, versions, t: Date.now() }))
+        } catch {
+            /* quota exceeded / disabled */
         }
     } catch {
-        /* 拿不到官方版本时退回主版本过滤 */
+        /* 拿不到发布清单时退回主版本过滤 */
     }
 }
 
-onMounted(loadOfficialVersion)
+onMounted(loadOfficialReleases)
 
 const officialMajor = computed(() => {
     const v = officialVersion.value
@@ -158,6 +185,9 @@ const officialMajor = computed(() => {
 })
 
 function isOfficialVersion(v: string): boolean {
+    const releases = officialReleases.value
+    if (releases && releases.length) return releases.includes(v)
+    // 拿不到发布清单时退回旧的主版本判断，至少挡住二开的高主版本上报
     const major = Number(v.split('.')[0])
     return Number.isFinite(major) && major <= officialMajor.value
 }
@@ -277,7 +307,9 @@ function versionRows(source: SourceKey): VersionRow[] {
     const jumps = s.jumps_by_source_version?.[source] ?? {}
     const keys = new Set([...Object.keys(installs), ...Object.keys(jumps)])
     const rows: VersionRow[] = [...keys]
-        .filter((k) => k !== 'unknown' && /^\d+(\.\d+)*$/.test(k) && isOfficialVersion(k))
+        .filter((k) => k !== 'unknown' && /^\d+(\.\d+)*$/.test(k))
+        // 只有扩展按正式发布版本过滤；油猴脚本不过滤
+        .filter((k) => source === 'userscript' || isOfficialVersion(k))
         .sort((a, b) => compareVersion(b, a))
         .map((k) => ({ v: k, installs: installs[k] ?? 0, jumps: jumps[k] ?? 0 }))
     const legacyInstalls = installs.unknown ?? 0
@@ -684,7 +716,7 @@ const devLoad = `// 方式 A：直接拖入 CRX（Chrome / Edge） [推荐]
 
             <!-- 60 天增长趋势 -->
             <div class="mt-4">
-                <GrowthChart />
+                <GrowthChart :extension-major="officialMajor" :extension-releases="officialReleases" />
             </div>
 
             <!-- 分浏览器加速量 + 热门版本 -->
